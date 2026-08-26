@@ -48,23 +48,37 @@ class Game:
     # the MCTS visit-count distribution at tau=1 -- that is the supervision
     # signal for the policy head; replacing it with one-hot would corrupt the
     # policy head training.
-    def start_self_play(self, player, temperature=1.0, temp_moves=10):
-        states, mcts_probs, current_players = [], [], [] 
+    # Playout cap randomization (Wu 2020, "Accelerating Self-Play Learning in
+    # Go"): with probability full_prob a move uses a full search of
+    # full_playout simulations (Dirichlet noise on, sample recorded for
+    # training); otherwise a fast search of fast_playout simulations with the
+    # noise disabled, whose sample is NOT recorded -- fast moves only advance
+    # the game so full-search samples get an outcome z from reasonable play.
+    # fast_playout=None disables the randomization (every move is a full
+    # search with the player's own default simulation count).
+    def start_self_play(self, player, temperature=1.0, temp_moves=10,
+                        full_playout=None, fast_playout=None, full_prob=1.0):
+        states, mcts_probs, current_players = [], [], []
         last_move = (-1, -1)
         current_player = 0
         steps = 0
         while True:
-            states.append(self.__get_board_input_tensor(last_move, current_player))
+            is_full = fast_playout is None or np.random.rand() < full_prob
+            state = self.__get_board_input_tensor(last_move, current_player)
 	    #print(f"Geting action, last_move={last_move}", file=sys.stderr)
             temp = temperature if steps < temp_moves else 1e-3
-            move, move_probs = player.get_action(self.board, last_move, temp, True, True)
+            move, move_probs = player.get_action(self.board, last_move, temp, True, True,
+                                                 n_playout=full_playout if is_full else fast_playout,
+                                                 add_noise=is_full)
 	    #print(f"Playing postion {move}", file=sys.stderr)
             player.play(move)
             self.board[move[0]][move[1]] = 2 * (1 - current_player) - 1
 	    #print(f"Board:\n{self.board}", file=sys.stderr)
             last_move = move
-            mcts_probs.append(move_probs)
-            current_players.append(current_player)
+            if is_full:
+                states.append(state)
+                mcts_probs.append(move_probs)
+                current_players.append(current_player)
             steps += 1
             end, win = player.check_end_win()
             if end:

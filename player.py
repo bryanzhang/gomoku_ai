@@ -116,7 +116,11 @@ class AlphaZeroPlayer:
     # policy head (same as AlphaZero -- what is stored is always N/sum(N));
     # the `temperature` argument only decides how THIS move is actually
     # picked and never pollutes the training target.
-    def get_action(self, np_board, last_move, temperature=1e-3, return_prob=True, self_play=False):
+    # n_playout overrides the constructor's simulate_times for this move only
+    # (used by playout cap randomization in self-play); add_noise=False turns
+    # off the Dirichlet noise for fast searches.
+    def get_action(self, np_board, last_move, temperature=1e-3, return_prob=True, self_play=False,
+                   n_playout=None, add_noise=True):
         x = last_move[0]
         y = last_move[1]
         if x < 0 or y < 0:
@@ -131,7 +135,7 @@ class AlphaZeroPlayer:
             raise RuntimeError('State not equal!')
 
         move_probs = np.zeros(self.board_size * self.board_size)
-        sensible_moves, sensible_probs = self.game.SearchBestMove(self.simulate_times, self.model_path, 1.0)
+        sensible_moves, sensible_probs = self.game.SearchBestMove(n_playout or self.simulate_times, self.model_path, 1.0)
         move_probs[sensible_moves] = sensible_probs  # training target: always the tau=1 visit-count distribution
         visit_probs = np.array(sensible_probs)
         select_probs = self.selection_probs(visit_probs, temperature)
@@ -139,7 +143,7 @@ class AlphaZeroPlayer:
         # tau). Adding 25% noise in the greedy tau->0 phase would
         # deliberately play a wasted move every few plies, turning the value
         # target z into a noisy label.
-        if self_play and temperature > self.GREEDY_TEMP:
+        if self_play and add_noise and temperature > self.GREEDY_TEMP:
             select_probs = 0.75 * select_probs + 0.25 * np.random.dirichlet(0.3 * np.ones(len(select_probs)))
         move = np.random.choice(sensible_moves, p=select_probs)
         move = (move % self.board_size, move // self.board_size)

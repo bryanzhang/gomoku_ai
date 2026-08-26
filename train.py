@@ -27,7 +27,8 @@ class TrainPipeline():
     def __init__(self, init_model=None, board_size=11, n_playout=1000, temp_moves=15,
                  game_batch_num=10000, eval_freq=1000, eval_games=20,
                  opp_model='', opp_simulations=500000, opp_c_puct=2.0, opp_reuse_states=True,
-                 num_blocks=3, channels=64):
+                 num_blocks=3, channels=64,
+                 full_playout=2000, fast_playout=400, full_playout_prob=0.25):
         self.board_width = board_size
         self.board_height = board_size
         self.board_size = board_size
@@ -44,6 +45,13 @@ class TrainPipeline():
         self.temp_moves = temp_moves
         self.save_freq = 10  # dump a checkpoint every this many batches
         self.n_playout = n_playout
+        # Playout cap randomization for self-play (see game.start_self_play):
+        # probability full_playout_prob of a full search (full_playout sims,
+        # Dirichlet noise, recorded for training), otherwise a fast search
+        # (fast_playout sims, no noise, not recorded).
+        self.full_playout = full_playout
+        self.fast_playout = fast_playout
+        self.full_playout_prob = full_playout_prob
         self.kl_targ = 0.02
         self.policy_value_net = PolicyValueNet(self.board_width, self.board_height, model_file=init_model,
                                                num_blocks=num_blocks, channels=channels)
@@ -112,7 +120,10 @@ class TrainPipeline():
     def collect_selfplay_data(self, n_games = 1):
         self.policy_value_net.save_model_with_torchscript(self.tmp_model_path)
         for i in range(n_games):
-            winner, play_data = self.game.start_self_play(self.mcts_player, temp_moves=self.temp_moves)
+            winner, play_data = self.game.start_self_play(self.mcts_player, temp_moves=self.temp_moves,
+                                                          full_playout=self.full_playout,
+                                                          fast_playout=self.fast_playout,
+                                                          full_prob=self.full_playout_prob)
             play_data = list(play_data)
             self.episode_len = len(play_data)
             play_data = self.get_augumented_data(play_data)
@@ -275,8 +286,17 @@ if __name__ == '__main__':
                         help='number of channels of the policy-value net (v2 ResNet); '
                              'consider a larger value for bigger boards')
     parser.add_argument('--n-playout', type=int, default=1000,
-                        help='MCTS simulations per move for the current model, both in '
-                             'self-play and evaluation')
+                        help='MCTS simulations per move for the current model in evaluation '
+                             '(self-play uses --full-playout/--fast-playout instead)')
+    parser.add_argument('--full-playout', type=int, default=2000,
+                        help='playout cap randomization: simulations of a full search in self-play '
+                             '(Dirichlet noise on, sample recorded for training)')
+    parser.add_argument('--fast-playout', type=int, default=400,
+                        help='playout cap randomization: simulations of a fast search in self-play '
+                             '(Dirichlet noise off, sample not recorded)')
+    parser.add_argument('--full-playout-prob', type=float, default=0.25,
+                        help='playout cap randomization: probability that a self-play move uses '
+                             'a full search; set to 1.0 to disable the randomization')
     parser.add_argument('--temp-moves', type=int, default=15,
                         help='explore with temperature=1.0 for the first N plies of self-play, '
                              'then switch to tau->0 (strongest move)')
@@ -306,5 +326,8 @@ if __name__ == '__main__':
                                       opp_c_puct=args.opp_c_puct,
                                       opp_reuse_states=args.opp_reuse_states,
                                       num_blocks=args.num_blocks,
-                                      channels=args.channels)
+                                      channels=args.channels,
+                                      full_playout=args.full_playout,
+                                      fast_playout=args.fast_playout,
+                                      full_playout_prob=args.full_playout_prob)
     training_pipeline.run()
