@@ -166,12 +166,54 @@ local CPU count).
 ./train.py current_policy.ckpt               # resume from a checkpoint
 ```
 
+The default remains the original multi-threaded rollout search within one game.
+To increase inference throughput, enable 32 independent self-play workers, each
+with its own MCTS tree and a batch of 32 leaves per model forward:
+
+```bash
+./train.py --parallel-self-play --self-play-threads 32 \
+           --self-play-inference-batch-size 32
+```
+
+Fixed-batch mode collects 32 games before training, including a smaller final round when necessary.
+Updates still run once per eligible game, but the self-play model snapshot is refreshed only once
+per round. The inference batch size can be 2–255. To avoid workers that finish early waiting for
+the whole batch, enable 14-worker rolling mode:
+
+```bash
+./train.py --parallel-self-play --rolling-self-play --self-play-threads 14 \
+           --self-play-inference-batch-size 32
+```
+
+Rolling mode keeps at most 14 games in flight and replaces each completed game immediately. Each
+slot has its own model file, so weights never change in the middle of a game. Training still updates
+once per eligible game and overlaps with the remaining self-play; it uses
+`max(1, CPU cores - self-play workers)` threads (2 on a 16-core host with 14 workers). At most twice
+the worker count of completed games can await training, bounding memory growth. At each exact
+1,000-game evaluation boundary, all self-play drains before the serial evaluation starts, rather
+than crossing into the next batch. Without `--parallel-self-play`, the original path is unchanged;
+multi-threaded AlphaZero evaluation and model-free pure-MCTS move search are independent of these
+switches.
+
+On hosts where a large pure-MCTS evaluation tree would otherwise coexist with training memory,
+`--isolated-eval` re-executes the same process after self-play has drained at an evaluation boundary.
+The checkpoint (including optimizer state), replay buffer, and Python/NumPy/PyTorch random states are
+saved before evaluation and restored afterwards, with `isolated_eval_state.pkl` in the run directory.
+Evaluation therefore runs without the training and self-play memory resident, without reducing its
+simulation count. Worker threads and native random state are recreated, so execution is not guaranteed
+to be bit-for-bit identical to an uninterrupted run. The default is off and preserves direct evaluation;
+`--eval-state` and `--resume-state` are internal recovery options.
+
 Artifacts (checkpoint `current_policy*.ckpt`, exported model
 `current_policy*.model`, tensorboard dir `gomoku_experiments*/`, and a
 snapshot per evaluation under `<board>x<board>_snapshots/`) are suffixed per
-board size, so 11x11 and 15x15 runs never overwrite each other. Evaluate
-periodically against pure MCTS or a fixed model (`--opp-model`); watch the
-curves with:
+board size, so 11x11 and 15x15 runs never overwrite each other. Self-play
+samples are trained on with uniform replay by default; prioritized
+experience replay is available as an experiment (`--per`, tunable via
+`--per-alpha`/`--per-beta`, replay capacity via `--buffer-size`) but was
+consistently slower than uniform sampling in 8x8 benchmarks (200 games,
+score vs pure MCTS at every evaluation point). Evaluate periodically against
+pure MCTS or a fixed model (`--opp-model`); watch the curves with:
 
 ```bash
 ./plot_train_curve.py --dir ./gomoku_experiments

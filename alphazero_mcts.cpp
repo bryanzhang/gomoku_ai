@@ -3,6 +3,8 @@
 
 PYBIND11_MODULE(gomoku_ai, m) {
     m.doc() = "Pybind11 pure MCTS gomoku plugin";
+    m.def("ClearModelCache", &gomoku_ai::ThreadLocalModels::Clear, py::arg("model_path"),
+          "Release cached TorchScript modules after all searches using model_path have stopped.");
 
     // pure mcts (model-free)
     py::class_<gomoku_ai::GomokuMCTSFramework<8, false>>(m, "PureMCTSFramework8")
@@ -124,7 +126,8 @@ PYBIND11_MODULE(gomoku_ai, m) {
         .def("AvailableCount", &gomoku_ai::GomokuMCTSFramework<8, true>::AvailableCount, "How many grids there are to put pieces\n")
         .def("IsEnd", &gomoku_ai::GomokuMCTSFramework<8, true>::IsEnd, "Is the game over(win,lose or draw)\n")
         .def("Reset", &gomoku_ai::GomokuMCTSFramework<8, true>::Reset, "Clear the search tree back to empty-board state, keeping the thread pool (and cached models) alive\n")
-        .def("SearchBestMove", &gomoku_ai::GomokuMCTSFramework<8, true>::SearchBestMoveWithModel<>, py::arg("simulate_times"), py::arg("model_path"), py::arg("temperature"), "Monte-Carlo tree search for specified times to search the best move.\n");
+        .def("SearchBestMove", &gomoku_ai::GomokuMCTSFramework<8, true>::SearchBestMoveWithModel<>, py::arg("simulate_times"), py::arg("model_path"), py::arg("temperature"), "Monte-Carlo tree search for specified times to search the best move.\n")
+        .def("SearchBestMoveBatched", &gomoku_ai::GomokuMCTSFramework<8, true>::SearchBestMoveWithModelBatched<>, py::arg("simulate_times"), py::arg("model_path"), py::arg("temperature"), py::arg("inference_batch_size"), py::call_guard<py::gil_scoped_release>(), "Single-tree MCTS with batched leaf inference; releases the Python GIL.\n");
 
     py::class_<gomoku_ai::GomokuMCTSFramework<11, true>>(m, "AlphaZeroMCTSFramework11")
         .def(py::init<int, float, bool>(),
@@ -148,7 +151,8 @@ PYBIND11_MODULE(gomoku_ai, m) {
         .def("AvailableCount", &gomoku_ai::GomokuMCTSFramework<11, true>::AvailableCount, "How many grids there are to put pieces\n")
         .def("IsEnd", &gomoku_ai::GomokuMCTSFramework<11, true>::IsEnd, "Is the game over(win,lose or draw)\n")
         .def("Reset", &gomoku_ai::GomokuMCTSFramework<11, true>::Reset, "Clear the search tree back to empty-board state, keeping the thread pool (and cached models) alive\n")
-        .def("SearchBestMove", &gomoku_ai::GomokuMCTSFramework<11, true>::SearchBestMoveWithModel<>, py::arg("simulate_times"), py::arg("model_path"), py::arg("temperature"), "Monte-Carlo tree search for specified times to search the best move.\n");
+        .def("SearchBestMove", &gomoku_ai::GomokuMCTSFramework<11, true>::SearchBestMoveWithModel<>, py::arg("simulate_times"), py::arg("model_path"), py::arg("temperature"), "Monte-Carlo tree search for specified times to search the best move.\n")
+        .def("SearchBestMoveBatched", &gomoku_ai::GomokuMCTSFramework<11, true>::SearchBestMoveWithModelBatched<>, py::arg("simulate_times"), py::arg("model_path"), py::arg("temperature"), py::arg("inference_batch_size"), py::call_guard<py::gil_scoped_release>(), "Single-tree MCTS with batched leaf inference; releases the Python GIL.\n");
 
     py::class_<gomoku_ai::GomokuMCTSFramework<15, true>>(m, "AlphaZeroMCTSFramework15")
         .def(py::init<int, float, bool>(),
@@ -172,5 +176,6 @@ PYBIND11_MODULE(gomoku_ai, m) {
         .def("AvailableCount", &gomoku_ai::GomokuMCTSFramework<15, true>::AvailableCount, "How many grids there are to put pieces\n")
         .def("IsEnd", &gomoku_ai::GomokuMCTSFramework<15, true>::IsEnd, "Is the game over(win,lose or draw)\n")
         .def("Reset", &gomoku_ai::GomokuMCTSFramework<15, true>::Reset, "Clear the search tree back to empty-board state, keeping the thread pool (and cached models) alive\n")
-        .def("SearchBestMove", &gomoku_ai::GomokuMCTSFramework<15, true>::SearchBestMoveWithModel<>, py::arg("simulate_times"), py::arg("model_path"), py::arg("temperature"), "Monte-Carlo tree search for specified times to search the best move.\n");
+        .def("SearchBestMove", &gomoku_ai::GomokuMCTSFramework<15, true>::SearchBestMoveWithModel<>, py::arg("simulate_times"), py::arg("model_path"), py::arg("temperature"), "Monte-Carlo tree search for specified times to search the best move.\n")
+        .def("SearchBestMoveBatched", &gomoku_ai::GomokuMCTSFramework<15, true>::SearchBestMoveWithModelBatched<>, py::arg("simulate_times"), py::arg("model_path"), py::arg("temperature"), py::arg("inference_batch_size"), py::call_guard<py::gil_scoped_release>(), "Single-tree MCTS with batched leaf inference; releases the Python GIL.\n");
 }

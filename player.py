@@ -78,7 +78,10 @@ class AlphaZeroPlayer:
     # visited move directly.
     GREEDY_TEMP = 1e-2
 
-    def __init__(self, board_size, simulate_times, model_path, cores, c_puct, reuse_states):
+    def __init__(self, board_size, simulate_times, model_path, cores, c_puct, reuse_states,
+                 inference_batch_size=1):
+        if not 1 <= inference_batch_size <= 255:
+            raise ValueError('inference_batch_size must be in [1, 255]')
         self.board_size = board_size
         self.cores = cores
         self.c_puct = c_puct
@@ -86,6 +89,7 @@ class AlphaZeroPlayer:
         self.game = _framework_class('AlphaZeroMCTSFramework', board_size)(cores, c_puct, reuse_states)
         self.simulate_times = simulate_times
         self.model_path = model_path
+        self.inference_batch_size = inference_batch_size
 
     def check_end_win(self):
         if self.game.AvailableCount() == 0:
@@ -131,7 +135,11 @@ class AlphaZeroPlayer:
             raise RuntimeError('State not equal!')
 
         move_probs = np.zeros(self.board_size * self.board_size)
-        sensible_moves, sensible_probs = self.game.SearchBestMove(self.simulate_times, self.model_path, 1.0)
+        if self.inference_batch_size > 1:
+            sensible_moves, sensible_probs = self.game.SearchBestMoveBatched(
+                self.simulate_times, self.model_path, 1.0, self.inference_batch_size)
+        else:
+            sensible_moves, sensible_probs = self.game.SearchBestMove(self.simulate_times, self.model_path, 1.0)
         move_probs[sensible_moves] = sensible_probs  # training target: always the tau=1 visit-count distribution
         visit_probs = np.array(sensible_probs)
         select_probs = self.selection_probs(visit_probs, temperature)

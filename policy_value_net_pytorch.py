@@ -76,10 +76,15 @@ class PolicyValueNet():
             self.policy_value_net.load_state_dict(ckpt)
             self.extra_state = {}
 
-    def train_step(self, state_batch, mcts_probs, winner_batch, lr):
+    # sample_weights: optional per-sample importance-sampling weights from
+    # prioritized replay (PER); each sample's loss is scaled by w_i before
+    # the batch mean. None = uniform (identical to the original behavior).
+    def train_step(self, state_batch, mcts_probs, winner_batch, lr, sample_weights=None):
         state_batch = Variable(torch.FloatTensor(state_batch))
         mcts_probs = Variable(torch.FloatTensor(mcts_probs))
         winner_batch = Variable(torch.FloatTensor(winner_batch))
+        if sample_weights is not None:
+            sample_weights = Variable(torch.FloatTensor(sample_weights))
 
         # zero the parameter gradients
         self.optimizer.zero_grad()
@@ -89,9 +94,13 @@ class PolicyValueNet():
         log_act_probs, value = self.policy_value_net(state_batch)
         # define the loss = (z - v)^2 - pi^T * log(p) + c||theta||^2
         # NOTE(junhaozhang): the L2 penalty is incorporated in optimizer
-        value_loss = F.mse_loss(value.view(-1), winner_batch)
-        policy_loss = -torch.mean(torch.sum(mcts_probs * log_act_probs, 1))
-        loss = value_loss + policy_loss
+        # per-sample losses, so PER can apply IS weights before the mean
+        value_loss = (value.view(-1) - winner_batch) ** 2
+        policy_loss = -torch.sum(mcts_probs * log_act_probs, 1)
+        per_sample_loss = value_loss + policy_loss
+        if sample_weights is not None:
+            per_sample_loss = per_sample_loss * sample_weights
+        loss = torch.mean(per_sample_loss)
 
         # backward and optimize
         loss.backward()

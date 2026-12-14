@@ -319,6 +319,11 @@ public:
         return *entry.models;
     }
 
+    static void Clear(const char* model_path) {
+        std::lock_guard<std::mutex> g(RegistryMutex());
+        Registry().erase(model_path);
+    }
+
     // NOTE(junhaozhang): the c10::Error thrown by torch::jit::load cannot
     // propagate safely out of a folly worker (unwinding aborts the whole
     // process, observed in practice), so here we do a limited backoff-retry
@@ -495,7 +500,7 @@ struct TreeNode {
         return new_value;
     }
 
-    void GenModelInputTensor(torch::Tensor& input_tensor, Move& last_move, bool is_last_black) {
+    void GenModelInputTensor(torch::Tensor& input_tensor, Move& last_move, bool is_last_black, int batch_index = 0) {
         // NOTE(jhzhang03): assumes input_tensor is all zeros
         // channel 1: current player's stones
         // channel 2: opponent's stones
@@ -507,15 +512,15 @@ struct TreeNode {
                 for (int y = 0; y <BOARD_SIZE; ++y) {
                     int idx = y * BOARD_SIZE + x;
                     if (blacks_[idx]) {
-                        accessor[0][0][y][x] = 1.0;
+                        accessor[batch_index][0][y][x] = 1.0;
                     } else if (!availables_[idx]) {
-                        accessor[0][1][y][x] = 1.0;
+                        accessor[batch_index][1][y][x] = 1.0;
                     }
                     // NOTE(junhaozhang): channel 4 means "black moves next"
                     // and must be filled with 1.0 across the whole plane, not
                     // just the empty points, otherwise it mismatches the
                     // training input produced by game.py on the Python side.
-                    accessor[0][3][y][x] = 1.0;
+                    accessor[batch_index][3][y][x] = 1.0;
                 }
             }
         } else {
@@ -523,15 +528,15 @@ struct TreeNode {
                 for (int y = 0; y < BOARD_SIZE; ++y) {
                     int idx = y * BOARD_SIZE+x;
                     if (blacks_[idx]) {
-                        accessor[0][1][y][x] = 1.0;
+                        accessor[batch_index][1][y][x] = 1.0;
                     } else if (!availables_[idx]) {
-                        accessor[0][0][y][x] = 1.0;
+                        accessor[batch_index][0][y][x] = 1.0;
                     }
                 }
             }
         }
         if (last_move.first >= 0 && last_move.second >= 0) {
-            accessor[0][2][last_move.second][last_move.first] = 1.0;
+            accessor[batch_index][2][last_move.second][last_move.first] = 1.0;
         }
     }
 
@@ -1006,6 +1011,45 @@ std::cerr << "Last black not equal!" << std::endl;
     }
 
     template <bool W = WITH_MODEL>
+    std::enable_if_t<W, std::pair<std::vector<int>, std::vector<double>>> SearchBestMoveWithModelBatched(int simulate_times, const char* model_path, float temperature, int inference_batch_size) {
+        if (inference_batch_size <= 0 || inference_batch_size > 255) {
+            throw std::invalid_argument("inference_batch_size must be in [1, 255]");
+        }
+
+        std::vector<int> sensible_moves;
+        std::vector<double> sensible_probs;
+        if (root_->IsEnd(last_move_, is_last_black_)) {
+            return { sensible_moves, sensible_probs };
+        }
+
+        std::atomic<int> finished_count = 0;
+        HPList<std::vector<uint64_t>> hp_list(1);
+        std::vector<std::vector<uint64_t>*> retire_list;
+        auto& models = ThreadLocalModels::Get(model_path);
+        MakeAllVisible();
+        for (int i = 0; i < simulate_times; i += inference_batch_size) {
+            int batch_size = std::min(inference_batch_size, simulate_times - i);
+            RolloutBatchWithModel(models, hp_list, retire_list, finished_count, i, batch_size);
+        }
+        hp_list.TryReclaim(retire_list);
+
+        std::vector<uint64_t>* root_children = (std::vector<uint64_t>*)(root_->children_ & 0x0000ffffffffffffuLL);
+        for (auto itr = root_children->begin(); itr != root_children->end(); ++itr) {
+            auto idx = (int)(*itr >> 56);
+            if (!root_->availables_[idx]) {
+                continue;
+            }
+            auto* child = (TreeNode<BOARD_SIZE, WITH_MODEL>*)(*itr & 0x00ffffffffffffff);
+            uint64_t concurrency_visits_score = child->concurrency_visits_score_;
+            uint32_t child_visits = ((uint32_t)(concurrency_visits_score >> 32) & 0xffffffu);
+            sensible_probs.push_back(1.0 / temperature * std::log(child_visits + 1.0e-10));
+            sensible_moves.push_back(idx);
+        }
+        softmax_inplace(sensible_probs);
+        return { sensible_moves, sensible_probs };
+    }
+
+    template <bool W = WITH_MODEL>
     std::enable_if_t<!W, Move> SearchBestMove(int simulate_times) {
         Move ret = { -1, -1 };
         if (root_->IsEnd(last_move_, is_last_black_)) {
@@ -1017,14 +1061,18 @@ std::cerr << "Last black not equal!" << std::endl;
         MTRetireLists<std::vector<uint64_t>> retire_lists;
  
         MakeAllVisible();
-        std::vector<folly::Future<folly::Unit>> futures;
-        for (int i = 0; i < simulate_times; ++i) {
-            folly::Future<folly::Unit> fut = folly::via(&executor_, [this, &hp_list, &finished_count, i, &retire_lists]() { this->Rollout(hp_list, finished_count, i, retire_lists); });
-            futures.emplace_back(std::move(fut));
-        }
-        for (auto itr = futures.begin(); itr != futures.end(); ++itr) {
-            auto& fut = *itr;
-            std::move(fut).get();
+        constexpr int search_task_chunk_size = 1024;
+        for (int begin = 0; begin < simulate_times; begin += search_task_chunk_size) {
+            const int chunk_size = std::min(search_task_chunk_size, simulate_times - begin);
+            std::vector<folly::Future<folly::Unit>> futures;
+            futures.reserve(chunk_size);
+            for (int i = begin; i < begin + chunk_size; ++i) {
+                folly::Future<folly::Unit> fut = folly::via(&executor_, [this, &hp_list, &finished_count, i, &retire_lists]() { this->Rollout(hp_list, finished_count, i, retire_lists); });
+                futures.emplace_back(std::move(fut));
+            }
+            for (auto& fut : futures) {
+                std::move(fut).get();
+            }
         }
     
         size_t total_rlist_size = 0;
@@ -1111,6 +1159,95 @@ std::cerr << "Last black not equal!" << std::endl;
             std::cerr << format("Rollout count: %d\n", count); 
         }
         retire_lists.UpdateThreadLocalRetireList(std::move(retire_list));
+    }
+
+    template <bool T = WITH_MODEL, typename std::enable_if_t<T, bool> = true>
+    void RolloutBatchWithModel(ThreadLocalModels& models, HPList<std::vector<uint64_t>>& hp_list,
+                               std::vector<std::vector<uint64_t>*>& retire_list,
+                               std::atomic<int>& finished_count, int task_idx, int batch_size) {
+        thread_local bool intraop_threads_set = false;
+        if (!intraop_threads_set) {
+            at::set_num_threads(1);
+            omp_set_num_threads(1);
+            intraop_threads_set = true;
+        }
+
+        struct PendingRollout {
+            TreeNode<BOARD_SIZE, WITH_MODEL>* node;
+            Move last_move;
+            bool is_last_black;
+            int inference_index;
+        };
+
+        auto& engine = get_threadlocal_generator();
+        std::vector<PendingRollout> pending;
+        pending.reserve(batch_size);
+        int inference_count = 0;
+        for (int i = 0; i < batch_size; ++i) {
+            TreeNode<BOARD_SIZE, WITH_MODEL>* node = root_;
+            Move last_move = last_move_;
+            bool is_last_black = is_last_black_;
+            node->WeakLock();
+            for (; ;) {
+                auto* children = (std::vector<uint64_t>*)(node->children_.load() & 0x0000ffffffffffff);
+                if (children == nullptr || children->empty()) {
+                    break;
+                }
+                auto elem = node->SelectAndExpand(task_idx + i, hp_list, retire_list, engine, c_puct_, !is_last_black);
+                auto idx = (int)(elem >> 56);
+                last_move = { (idx % BOARD_SIZE), (idx / BOARD_SIZE) };
+                is_last_black = !is_last_black;
+                node = (TreeNode<BOARD_SIZE, WITH_MODEL>*)(elem & 0x00ffffffffffffffuLL);
+                node->WeakLock();
+            }
+            int inference_index = node->IsEnd(last_move, is_last_black) ? -1 : inference_count++;
+            pending.push_back({node, last_move, is_last_black, inference_index});
+        }
+
+        torch::Tensor policy_tensor;
+        torch::Tensor value_tensor;
+        if (inference_count > 0) {
+            torch::Tensor input_tensor = torch::zeros({inference_count, 4, BOARD_SIZE, BOARD_SIZE});
+            for (auto& rollout : pending) {
+                if (rollout.inference_index >= 0) {
+                    rollout.node->GenModelInputTensor(input_tensor, rollout.last_move,
+                                                      rollout.is_last_black, rollout.inference_index);
+                }
+            }
+            auto& model = models.GetThreadLocalModel();
+            std::vector<torch::jit::IValue> inputs;
+            inputs.push_back(input_tensor);
+            auto output_tuple = model.forward(inputs).toTuple();
+            policy_tensor = output_tuple->elements()[0].toTensor();
+            value_tensor = output_tuple->elements()[1].toTensor();
+        }
+        const float* policy_output = policy_tensor.defined() ? policy_tensor.data_ptr<float>() : nullptr;
+        const float* value_output = value_tensor.defined() ? value_tensor.data_ptr<float>() : nullptr;
+
+        for (auto& rollout : pending) {
+            float score = 1.0;
+            if (rollout.inference_index < 0) {
+                if (rollout.node->availables_.count() == 0) {
+                    score = 0.0;
+                }
+            } else {
+                int output_index = rollout.inference_index;
+                score = -value_output[output_index];
+                std::map<int, float> act_probs;
+                for (int x = 0; x < BOARD_SIZE; ++x) {
+                    for (int y = 0; y < BOARD_SIZE; ++y) {
+                        int policy_index = output_index * BOARD_SIZE * BOARD_SIZE + y * BOARD_SIZE + x;
+                        act_probs[y * BOARD_SIZE + x] = std::exp(policy_output[policy_index]);
+                    }
+                }
+                rollout.node->Expand(act_probs, !rollout.is_last_black);
+            }
+            rollout.node->UpdateRecursively(score);
+            int count = finished_count.fetch_add(1) + 1;
+            if (__builtin_expect((count % 100000) == 0, 0)) {
+                std::cout << format("Rollout count: %d\n", count);
+            }
+        }
     }
 
     template <bool T = WITH_MODEL, typename std::enable_if_t<T, bool> = true>

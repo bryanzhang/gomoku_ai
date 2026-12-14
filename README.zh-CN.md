@@ -155,11 +155,45 @@ virtualenv 或其他 Python 版本也能直接使用。
 ./train.py current_policy.ckpt               # 从 checkpoint 续训
 ```
 
+默认仍采用原来的“一局棋内多线程并行 rollout”。需要提高模型推理吞吐量时，可开启
+32 路独立自博弈，每路独占一棵 MCTS 树，并在该线程内累计 32 个叶子做一次批量推理：
+
+```bash
+./train.py --parallel-self-play --self-play-threads 32 \
+           --self-play-inference-batch-size 32
+```
+
+固定批次模式每轮收集 32 局后再训练，最后不足 32 局也会正常收集；每轮仍按逐局对应的
+回放条件执行相同次数的训练更新，但自博弈模型每 32 局才刷新一次。推理 batch 可设为 2–255。
+如需避免先完成的 worker 等待整批结束，可使用 14 路滚动模式：
+
+```bash
+./train.py --parallel-self-play --rolling-self-play --self-play-threads 14 \
+           --self-play-inference-batch-size 32
+```
+
+滚动模式始终保持最多 14 局在途，完成一局就补一局；每个槽位有独立模型文件，同一局不会
+中途切换权重。每局仍按原条件更新一次，训练与其余自博弈并行，训练线程数为
+`max(1, CPU 核数 - 自博弈线程数)`（16 核、14 路时为 2）。待训练结果最多积压两倍 worker
+数，避免内存无限增长。每到整千局评估点会排空自博弈，再串行执行评估，评估节点不再跨到
+下一批。关闭 `--parallel-self-play` 时完全走原路径；评估所用的 AlphaZero 多线程搜索和
+model-free 纯 MCTS 多线程落子决策不受这些开关影响。
+
+如果纯 MCTS 的大规模评估树与训练内存同时驻留会导致内存不足，可开启 `--isolated-eval`。
+它会在评估点排空自博弈后替换当前进程镜像：先保存检查点（含优化器状态）、回放池以及
+Python/NumPy/PyTorch 随机状态，评估结束后自动恢复；状态文件为运行目录下的
+`isolated_eval_state.pkl`。这样评估时不再驻留训练和自博弈内存，且不减少模拟次数。
+工作线程和原生随机状态会重建，因此不保证执行轨迹与不中断运行逐位一致。该开关默认关闭，
+保留直接评估路径；`--eval-state` 和 `--resume-state` 是内部恢复参数。
+
 训练产物（checkpoint `current_policy*.ckpt`、导出的模型
 `current_policy*.model`、tensorboard 目录 `gomoku_experiments*/`，以及每次评估
 保存到 `<board>x<board>_snapshots/` 的快照）都按棋盘尺寸带后缀，11x11 与 15x15
-的训练任务不会互相覆盖。可以定期与纯 MCTS 或固定模型（`--opp-model`）评估；
-用以下命令查看曲线：
+的训练任务不会互相覆盖。自对弈样本默认按均匀回放训练；优先经验回放（PER）
+作为实验性功能提供（`--per` 开启，`--per-alpha`/`--per-beta` 可调，
+`--buffer-size` 设置回放缓冲区容量），但在 8x8 基准测试（200 局）中
+每个评估点都一致地慢于均匀采样。可以定期与纯 MCTS 或固定模型（`--opp-model`）
+评估；用以下命令查看曲线：
 
 ```bash
 ./plot_train_curve.py --dir ./gomoku_experiments

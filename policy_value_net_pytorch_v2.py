@@ -95,9 +95,9 @@ class PolicyValueNetV2(PolicyValueNet):
             self.policy_value_net.train()
         return act_probs, value
 
-    def train_step(self, state_batch, mcts_probs, winner_batch, lr):
+    def train_step(self, state_batch, mcts_probs, winner_batch, lr, sample_weights=None):
         self.policy_value_net.train()
-        return super().train_step(state_batch, mcts_probs, winner_batch, lr)
+        return super().train_step(state_batch, mcts_probs, winner_batch, lr, sample_weights)
 
     # Export copy: deep-copy the training net, fold every conv (bias-free) +
     # BN pair into a conv with bias, and replace BN with Identity -- the
